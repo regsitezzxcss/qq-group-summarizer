@@ -1,0 +1,42 @@
+{
+  "onebot": {
+    "url": "ws://127.0.0.1:3001",
+    "token": ""
+  },
+  "ownerQQ": "",
+  "groups": [],
+  "excludeGroups": [],
+  "batch": {
+    "minMessages": 400,
+    "maxMessages": 600,
+    "intervalMinutes": 45,
+    "checkSeconds": 60
+  },
+  "highlight": {
+    "roles": ["owner", "admin"],
+    "keywords": [],
+    "atAll": true,
+    "atMe": true
+  },
+  "llm": {
+    "baseUrl": "",
+    "endpoint": "",
+    "apiKey": "",
+    "apiKeyEnv": "SUMMARY_API_KEY",
+    "model": "",
+    "temperature": 0.3,
+    "maxTokens": 1200,
+    "timeoutSeconds": 120,
+    "extraHeaders": {}
+  },
+  "push": {
+    "maxCharsPerMessage": 1500,
+    "delayMs": 3000,
+    "importantLines": 10,
+    "saveMarkdown": true
+  },
+  "storage": {
+    "retentionDays": 30,
+    "maxCharsPerLine": 200
+  }
+}

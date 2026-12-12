@@ -1,0 +1,14 @@
+{
+  "name": "qq-group-summarizer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "通过 OneBot 11 读取小号所在群的消息，攒够一批后调用大模型总结并私聊推送给主号",
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test-llm": "node src/main.mjs --test-llm"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
