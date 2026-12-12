@@ -22,7 +22,7 @@ E:\QQBot
 2. 在「插件」页安装并启用「NTQQ 协议」，到 auth.luckylillia.com 获取 Auth Token，填到侧边栏「NTQQ 协议」页，登录小号。
 3. 在「插件」页安装并启用「OneBot 11」，在侧边栏「OneBot 11」页添加一个正向 WebSocket：监听 `127.0.0.1`，端口 `3001`，消息格式选 array。如果设了 Token，要和 `config.json` 里的 `onebot.token` 一致。
 4. 编辑 `config.json`，至少要填 `ownerQQ`、`llm.baseUrl`、`llm.model` 和 `llm.apiKey`（也可以改用环境变量 `SUMMARY_API_KEY`）。
-5. 运行 `start.cmd --test-llm` 测试总结接口，通过后双击 `start.cmd` 正式运行。
+5. 运行 `start.cmd --test-llm` 测试总结接口（只测模型，不需要 OneBot，也不推送），它会打印候选模型和实际用上的模型。通过后双击 `start.cmd` 正式运行。
 
 ## 配置项
 
@@ -38,6 +38,8 @@ E:\QQBot
 | `highlight.roles` / `keywords` / `atAll` / `atMe` | 标记为重点的条件：群主和管理员、关键词、@全体成员、@小号 |
 | `llm.baseUrl` | OpenAI 兼容接口根地址，程序自动拼上 `/chat/completions` |
 | `llm.endpoint` | 完整请求地址，填了它就不用 `baseUrl` |
+| `llm.model` | 模型名。可以填一个字符串，也可以填一个按优先级排列的列表，例如 `["nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free", "openrouter/free"]`。前一个报错或返回空内容时自动换下一个；遇到 401/403（密钥问题）直接停止，不再往下试 |
+| `llm.apiKey` / `llm.apiKeyEnv` | 接口密钥；`apiKey` 留空时读取 `apiKeyEnv` 指定的环境变量（默认 `SUMMARY_API_KEY`） |
 | `llm.extraHeaders` | 额外的请求头 |
 | `push.importantLines` | 推送里附带多少条重点原文（默认 10，填 0 关闭） |
 | `storage.retentionDays` | 已总结的原始消息保留多少天 |

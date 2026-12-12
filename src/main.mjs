@@ -135,10 +135,16 @@ function loadConfig() {
   config.excludeGroups = (config.excludeGroups ?? []).map(String)
   config.highlight.keywords = (config.highlight.keywords ?? []).map(k => String(k).toLowerCase()).filter(Boolean)
   const problems = []
-  if (!/^\d{5,12}$/.test(config.ownerQQ)) problems.push('ownerQQ 需要填主号的 QQ 号')
+  if (!process.argv.includes('--test-llm') && !/^\d{5,12}$/.test(config.ownerQQ)) problems.push('ownerQQ 需要填主号的 QQ 号')
   const url = config.llm.endpoint || config.llm.baseUrl
   if (!/^https?:\/\//.test(url) || /你的/.test(url)) problems.push('llm.baseUrl（或 llm.endpoint）需要填总结接口地址')
-  if (!config.llm.model || /填/.test(config.llm.model)) problems.push('llm.model 需要填模型名')
+  const models = (Array.isArray(config.llm.model) ? config.llm.model : [config.llm.model])
+    .map(model => String(model ?? '').trim())
+    .filter(Boolean)
+  if (!models.length || models.some(model => /填/.test(model))) {
+    problems.push('llm.model 需要填模型名（可以是一个，也可以是按优先级排列的列表）')
+  }
+  config.llm.models = models
   if (!(config.batch.minMessages >= 1 && config.batch.maxMessages >= config.batch.minMessages)) {
     problems.push('batch.maxMessages 不能小于 batch.minMessages')
   }
@@ -448,15 +454,14 @@ function llmEndpoint() {
   return cfg.llm.endpoint || cfg.llm.baseUrl.replace(/\/+$/, '') + '/chat/completions'
 }
 
-async function chat(messages) {
-  const key = cfg.llm.apiKey || process.env[cfg.llm.apiKeyEnv] || ''
-  const headers = { 'content-type': 'application/json', ...cfg.llm.extraHeaders }
-  if (key) headers.authorization = `Bearer ${key}`
+let lastModelUsed = ''
+
+async function requestModel(model, messages, headers) {
   const response = await fetch(llmEndpoint(), {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      model: cfg.llm.model,
+      model,
       messages,
       temperature: cfg.llm.temperature,
       max_tokens: cfg.llm.maxTokens,
@@ -465,13 +470,18 @@ async function chat(messages) {
     signal: AbortSignal.timeout(cfg.llm.timeoutSeconds * 1000),
   })
   const body = await response.text()
-  if (!response.ok) throw new Error(`总结接口返回 HTTP ${response.status}：${clip(body, 300)}`)
+  if (!response.ok) {
+    const error = new Error(`总结接口返回 HTTP ${response.status}：${clip(body, 300)}`)
+    error.fatal = response.status === 401 || response.status === 403
+    throw error
+  }
   let data
   try {
     data = JSON.parse(body)
   } catch {
     throw new Error(`总结接口返回的不是 JSON：${clip(body, 300)}`)
   }
+  if (data?.error) throw new Error(`总结接口返回错误：${clip(JSON.stringify(data.error), 300)}`)
   const content = data?.choices?.[0]?.message?.content
   const text = Array.isArray(content) ? content.map(part => part?.text ?? '').join('') : String(content ?? '')
   const cleaned = text
@@ -480,7 +490,26 @@ async function chat(messages) {
     .replace(/^#{1,6}\s*/gm, '')
     .trim()
   if (!cleaned) throw new Error(`总结接口没有返回内容：${clip(body, 300)}`)
-  return cleaned
+  return { text: cleaned, model: data?.model || model }
+}
+
+async function chat(messages) {
+  const key = cfg.llm.apiKey || process.env[cfg.llm.apiKeyEnv] || ''
+  const headers = { 'content-type': 'application/json', ...cfg.llm.extraHeaders }
+  if (key) headers.authorization = `Bearer ${key}`
+  const failures = []
+  for (const model of cfg.llm.models) {
+    try {
+      const result = await requestModel(model, messages, headers)
+      lastModelUsed = result.model
+      return result.text
+    } catch (error) {
+      failures.push(`${model}：${error.message}`)
+      if (error.fatal) break
+      if (cfg.llm.models.length > 1) log('WARN', `模型 ${model} 调用失败，换下一个：${error.message}`)
+    }
+  }
+  throw new Error(`没有可用的模型：\n- ${failures.join('\n- ')}`)
 }
 
 function roleSuffix(role) {
@@ -739,7 +768,7 @@ if (process.argv.includes('--test-llm')) {
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: sample },
     ])
-    console.log(`接口可用：${llmEndpoint()}\n模型：${cfg.llm.model}\n---\n${reply}`)
+    console.log(`接口可用：${llmEndpoint()}\n候选模型：${cfg.llm.models.join(' > ')}\n实际使用：${lastModelUsed}\n---\n${reply}`)
     process.exit(0)
   } catch (error) {
     console.error(`接口测试失败：${error.message}`)
