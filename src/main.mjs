@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -35,6 +36,7 @@ const DEFAULTS = {
   ownerQQ: '',
   groups: [],
   excludeGroups: [],
+  ignoreUsers: ['2854196310'],
   batch: { minMessages: 400, maxMessages: 600, intervalMinutes: 45, checkSeconds: 60 },
   highlight: { roles: ['owner', 'admin'], keywords: [], atAll: true, atMe: true },
   llm: {
@@ -44,21 +46,25 @@ const DEFAULTS = {
     apiKeyEnv: 'SUMMARY_API_KEY',
     model: '',
     temperature: 0.3,
-    maxTokens: 1200,
+    maxTokens: 2000,
     timeoutSeconds: 120,
     extraHeaders: {},
   },
-  push: { maxCharsPerMessage: 1500, delayMs: 3000, importantLines: 10, saveMarkdown: true },
+  push: { maxCharsPerMessage: 1500, delayMs: 3000, importantLines: 10, saveMarkdown: true, image: true, savePng: true },
+  render: { command: 'rsvg-convert', width: 1080, font: 'WenQuanYi Micro Hei, Noto Sans CJK SC, sans-serif' },
   storage: { retentionDays: 30, maxCharsPerLine: 200 },
 }
 
 const SYSTEM_PROMPT = [
-  '你是群聊记录整理助手。根据给出的 QQ 群聊天记录写一份简洁的中文摘要，让没空看群的人快速知道群里发生了什么。',
-  '输出格式（纯文本，不要用 Markdown 符号）：',
-  '【重点】群主、管理员的通知、决定、公告，以及带 ★ 的消息里有实际内容的部分，每条一行；没有就写“无”。',
-  '【话题】按话题归纳群里聊了什么，每个话题一两句，注明主要参与者。',
-  '【时间点/待办】提到的活动安排、截止时间、需要大家做的事；没有就省略这一节。',
-  '要求：只依据记录内容，不编造、不推测，不评价任何成员；闲聊、表情、刷屏可以略过；总长度尽量控制在 600 字以内。',
+  '你是群聊记录整理助手。阅读给出的 QQ 群聊天记录，提炼真正有信息量的内容，让没空看群的人一眼知道群里发生了什么、得出了什么结论。',
+  '只输出一个 JSON 对象，不要输出任何其他文字，也不要用代码块包裹。格式：',
+  '{"headline":"一句话概括这段时间群里最主要的事，30 字以内","highlights":["群主、管理员或带 ★ 的消息里的实际通知、决定、公告，或群里形成的重要结论，每条一句"],"topics":[{"title":"话题名，12 字以内","points":["具体的观点、结论、数据、推荐、问答，每条一句，写清是谁说的"],"people":["主要参与者昵称"]}],"todos":["提到的活动安排、截止时间、需要大家做的事"]}',
+  '要求：',
+  '1. 写具体内容，不写空话。错误示范：“成员讨论了几个模型的优劣”。正确示范：“Tibo 认为 A 模型长上下文更便宜；ASTRAL 已改回 6.1 版本”。',
+  '2. 话题按重要程度排序，最多 6 个，每个话题 2 到 5 条要点。',
+  '3. 入群欢迎等模板化的重复消息、广告、闲聊、表情、刷屏一律略过，不要写进任何部分。',
+  '4. 只依据记录内容，不编造、不推测，不评价任何成员。某一部分没有内容就给空数组 []。',
+  '5. 总字数控制在 700 字以内。',
 ].join('\n')
 
 for (const dir of [DATA_DIR, LOG_DIR, SUMMARY_DIR]) mkdirSync(dir, { recursive: true })
@@ -133,6 +139,7 @@ function loadConfig() {
   config.ownerQQ = String(config.ownerQQ ?? '').trim()
   config.groups = (config.groups ?? []).map(String)
   config.excludeGroups = (config.excludeGroups ?? []).map(String)
+  config.ignoreUsers = (config.ignoreUsers ?? []).map(String)
   config.highlight.keywords = (config.highlight.keywords ?? []).map(k => String(k).toLowerCase()).filter(Boolean)
   const problems = []
   if (!process.argv.includes('--test-llm') && !/^\d{5,12}$/.test(config.ownerQQ)) problems.push('ownerQQ 需要填主号的 QQ 号')
@@ -192,6 +199,9 @@ db.exec(`
   create table if not exists state (key text primary key, value text);
   create table if not exists group_names (group_id text primary key, name text, updated_at integer);
 `)
+try {
+  db.exec('alter table batches add column digest text')
+} catch {}
 
 const sql = {
   insertMessage: db.prepare(
@@ -202,7 +212,7 @@ const sql = {
   ),
   pendingRows: db.prepare('select * from messages where group_id = ? and batch_id is null order by id limit ?'),
   insertBatch: db.prepare(
-    'insert into batches (group_id, first_id, last_id, count, important_count, start_time, end_time, summary, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'insert into batches (group_id, first_id, last_id, count, important_count, start_time, end_time, summary, digest, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
   ),
   assignBatch: db.prepare(
     'update messages set batch_id = ? where group_id = ? and batch_id is null and id between ? and ?',
@@ -221,6 +231,7 @@ const sql = {
   ),
   cleanupMessages: db.prepare('delete from messages where batch_id is not null and time < ?'),
   cleanupBatches: db.prepare('delete from batches where pushed = 1 and created_at < ?'),
+  dropUserPending: db.prepare('delete from messages where batch_id is null and user_id = ?'),
 }
 
 function getState(key) {
@@ -432,6 +443,7 @@ function storeGroupMessage(event) {
   const groupId = String(event.group_id)
   if (!groupAllowed(groupId)) return
   if (bot.selfId && String(event.user_id) === bot.selfId) return
+  if (cfg.ignoreUsers.includes(String(event.user_id))) return
   const content = messageToText(event.message, event.raw_message).trim()
   if (!content) return
   const sender = event.sender ?? {}
@@ -534,10 +546,211 @@ async function summarize(groupId, rows) {
     '',
     ...lines,
   ].join('\n')
-  return chat([
+  const reply = await chat([
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: prompt },
   ])
+  const digest = parseDigest(reply)
+  if (!digest) {
+    log('WARN', `模型 ${lastModelUsed} 没有按 JSON 返回，改发原文`)
+    return { text: reply, digest: null }
+  }
+  digest.model = lastModelUsed
+  return { text: digestToText(digest), digest }
+}
+
+function listOf(value) {
+  return (Array.isArray(value) ? value : [])
+    .map(item => (item && typeof item === 'object' ? Object.values(item).join('：') : String(item ?? '')).trim())
+    .filter(Boolean)
+}
+
+function parseDigest(raw) {
+  const text = String(raw ?? '').replace(/```(?:json)?/gi, '')
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  let data
+  try {
+    data = JSON.parse(text.slice(start, end + 1))
+  } catch {
+    return null
+  }
+  const topics = (Array.isArray(data?.topics) ? data.topics : [])
+    .map(topic => ({
+      title: String(topic?.title ?? '').trim(),
+      points: listOf(topic?.points),
+      people: listOf(topic?.people),
+    }))
+    .filter(topic => topic.title || topic.points.length)
+  const digest = {
+    headline: String(data?.headline ?? '').trim(),
+    highlights: listOf(data?.highlights),
+    topics,
+    todos: listOf(data?.todos),
+  }
+  if (!digest.headline && !digest.highlights.length && !topics.length) return null
+  return digest
+}
+
+function digestToText(digest) {
+  const out = []
+  if (digest.headline) out.push(`【一句话】${digest.headline}`, '')
+  out.push('【重点】', ...(digest.highlights.length ? digest.highlights.map(item => `· ${item}`) : ['无']))
+  if (digest.topics.length) {
+    out.push('', '【话题】')
+    digest.topics.forEach((topic, index) => {
+      out.push(`${index + 1}. ${topic.title}${topic.people.length ? `（${topic.people.join('、')}）` : ''}`)
+      for (const point of topic.points) out.push(`   · ${point}`)
+    })
+  }
+  if (digest.todos.length) out.push('', '【时间点/待办】', ...digest.todos.map(item => `· ${item}`))
+  return out.join('\n')
+}
+
+const ACCENTS = ['#4C6EF5', '#12B886', '#F08C00', '#E8590C', '#AE3EC9', '#1098AD']
+
+function charWidth(ch) {
+  return /[\u0020-\u007e]/.test(ch) ? 0.56 : 1
+}
+
+function wrapText(text, size, maxWidth) {
+  const lines = []
+  let line = ''
+  let width = 0
+  for (const ch of String(text)) {
+    const w = charWidth(ch) * size
+    if (line && width + w > maxWidth) {
+      lines.push(line.trimEnd())
+      line = ''
+      width = 0
+      if (ch === ' ') continue
+    }
+    line += ch
+    width += w
+  }
+  if (line) lines.push(line)
+  return lines.length ? lines : ['']
+}
+
+function escapeXml(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function renderDigestSvg(batch, digest) {
+  const W = cfg.render.width
+  const P = 48
+  const inner = W - P * 2
+  const body = []
+  let y = P
+  const lines = (list, x, top, size, color, weight = 400) => {
+    const lh = Math.round(size * 1.5)
+    list.forEach((line, i) => {
+      body.push(`<text x="${x}" y="${top + i * lh + Math.round(size * 1.12)}" font-size="${size}" font-weight="${weight}" fill="${color}">${escapeXml(line)}</text>`)
+    })
+    return list.length * lh
+  }
+  const bullets = (items, x, top, width, size, color, dot) => {
+    let h = 0
+    for (const item of items) {
+      body.push(`<circle cx="${x + Math.round(size * 0.3)}" cy="${top + h + Math.round(size * 0.75)}" r="${Math.round(size * 0.17)}" fill="${dot}"/>`)
+      h += lines(wrapText(item, size, width - size), x + size, top + h, size, color) + Math.round(size * 0.3)
+    }
+    return h
+  }
+  const card = (x, width, fill, stroke, draw) => {
+    const pad = 28
+    const at = body.length
+    const top = y
+    const h = draw(top + pad) + pad * 2
+    body.splice(at, 0, `<rect x="${x}" y="${top}" width="${width}" height="${h}" rx="22" fill="${fill}"${stroke ? ` stroke="${stroke}" stroke-width="2"` : ''}/>`)
+    y += h
+    return top
+  }
+
+  y += lines(wrapText(`${groupLabel(batch.group_id)} · 群聊速览`, 44, inner), P, y, 44, '#1F2430', 700)
+  y += lines([`#${batch.id}　${rangeText(batch.start_time, batch.end_time)}　${batch.count} 条消息`], P, y, 26, '#6B7280') + 20
+  if (digest.headline) {
+    card(P, inner, '#1F2430', '', top => lines(wrapText(digest.headline, 32, inner - 56), P + 28, top, 32, '#FFFFFF', 700))
+    y += 28
+  }
+  if (digest.highlights.length) {
+    card(P, inner, '#FFF8E1', '#FFE08A', top => {
+      const h = lines(['★ 重点'], P + 28, top, 30, '#B26A00', 700) + 10
+      return h + bullets(digest.highlights, P + 28, top + h, inner - 56, 28, '#3D3320', '#F59F00')
+    })
+    y += 28
+  }
+  if (digest.topics.length) {
+    y += lines(['话题脉络'], P, y, 30, '#1F2430', 700) + 12
+    const trunkX = P + 16
+    const cardX = P + 52
+    const cardW = W - P - cardX
+    const nodes = []
+    digest.topics.forEach((topic, index) => {
+      const color = ACCENTS[index % ACCENTS.length]
+      const top = card(cardX, cardW, '#FFFFFF', '#E3E7EF', t => {
+        let h = lines(wrapText(`${index + 1}. ${topic.title}`, 32, cardW - 56), cardX + 28, t, 32, color, 700)
+        if (topic.people.length) h += lines(wrapText(`参与：${topic.people.join('、')}`, 24, cardW - 56), cardX + 28, t + h, 24, '#8A90A0')
+        h += 10
+        return h + bullets(topic.points, cardX + 28, t + h, cardW - 56, 28, '#2B2F3A', color)
+      })
+      nodes.push({ cy: top + 52, color })
+      y += 24
+    })
+    const first = nodes[0].cy
+    const last = nodes.at(-1).cy
+    if (last > first) body.push(`<line x1="${trunkX}" y1="${first}" x2="${trunkX}" y2="${last}" stroke="#C9D0DC" stroke-width="4"/>`)
+    for (const node of nodes) {
+      body.push(`<line x1="${trunkX}" y1="${node.cy}" x2="${cardX}" y2="${node.cy}" stroke="${node.color}" stroke-width="4"/>`)
+      body.push(`<circle cx="${trunkX}" cy="${node.cy}" r="11" fill="${node.color}" stroke="#F4F6FA" stroke-width="4"/>`)
+    }
+    y += 4
+  }
+  if (digest.todos.length) {
+    card(P, inner, '#E6FCF5', '#96F2D7', top => {
+      const h = lines(['时间点 / 待办'], P + 28, top, 30, '#087F5B', 700) + 10
+      return h + bullets(digest.todos, P + 28, top + h, inner - 56, 28, '#16352B', '#12B886')
+    })
+    y += 28
+  }
+  const now = stamp()
+  y += lines([`由 ${digest.model || '模型'} 整理 · ${now.date} ${now.hm}`], P, y, 22, '#9AA1AD')
+  const H = y + P
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${escapeXml(cfg.render.font)}"><rect width="${W}" height="${H}" fill="#F4F6FA"/>${body.join('')}</svg>`
+}
+
+function svgToPng(svg) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cfg.render.command, ['-f', 'png'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const out = []
+    const err = []
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60000)
+    child.stdout.on('data', chunk => out.push(chunk))
+    child.stderr.on('data', chunk => err.push(chunk))
+    child.on('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve(Buffer.concat(out))
+      else reject(new Error(`${cfg.render.command} 退出码 ${code}：${clip(Buffer.concat(err).toString(), 200)}`))
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(svg)
+  })
+}
+
+async function renderToFile(batch, digest, name) {
+  try {
+    const png = await svgToPng(renderDigestSvg(batch, digest))
+    const file = path.join(SUMMARY_DIR, name)
+    writeFileSync(file, png)
+    console.log(`图片：${file}（${Math.round(png.length / 1024)} KB）`)
+  } catch (error) {
+    console.log(`图片渲染失败：${error.message}`)
+  }
 }
 
 function importantLines(batch) {
@@ -610,6 +823,24 @@ async function sendToOwner(text) {
   }
 }
 
+async function sendDigestImage(batch) {
+  const key = `imageSent:${batch.id}`
+  if (getState(key)) return
+  try {
+    const png = await svgToPng(renderDigestSvg(batch, JSON.parse(batch.digest)))
+    if (cfg.push.savePng) writeFileSync(path.join(SUMMARY_DIR, `${stamp(batch.created_at).date}-${batch.id}.png`), png)
+    await bot.call(
+      'send_private_msg',
+      { user_id: Number(OWNER), message: [{ type: 'image', data: { file: `base64://${png.toString('base64')}` } }] },
+      60000,
+    )
+    setState(key, 1)
+    await sleep(cfg.push.delayMs)
+  } catch (error) {
+    log('WARN', `总结图片 #${batch.id} 发送失败，先只发文字：${error.message}`)
+  }
+}
+
 let flushing = false
 
 async function flushUnpushed() {
@@ -617,6 +848,7 @@ async function flushUnpushed() {
   flushing = true
   try {
     for (const batch of sql.unpushed.all()) {
+      if (cfg.push.image && batch.digest) await sendDigestImage(batch)
       await sendToOwner(formatPush(batch))
       sql.markPushed.run(batch.id)
       log('INFO', `已推送总结 #${batch.id}（${groupLabel(batch.group_id)}，${batch.count} 条）`)
@@ -628,7 +860,7 @@ async function flushUnpushed() {
   }
 }
 
-function createBatch(groupId, rows, summary) {
+function createBatch(groupId, rows, summary, digest) {
   const importantCount = rows.filter(row => row.important).length
   db.exec('begin')
   try {
@@ -641,6 +873,7 @@ function createBatch(groupId, rows, summary) {
       rows[0].time,
       rows.at(-1).time,
       summary,
+      digest ? JSON.stringify(digest) : null,
       Date.now(),
     )
     const batchId = Number(result.lastInsertRowid)
@@ -677,8 +910,8 @@ async function tick({ force = false } = {}) {
         const rows = sql.pendingRows.all(groupId, size)
         if (!rows.length) break
         log('INFO', `开始总结 ${groupLabel(groupId)}：${rows.length} 条`)
-        const summary = await summarize(groupId, rows)
-        const batch = createBatch(groupId, rows, summary)
+        const { text, digest } = await summarize(groupId, rows)
+        const batch = createBatch(groupId, rows, text, digest)
         saveMarkdown(batch)
         made += 1
       }
@@ -753,6 +986,11 @@ if (!cfg.llm.apiKey && !process.env[cfg.llm.apiKeyEnv]) {
   log('WARN', `没有配置 llm.apiKey，也没有环境变量 ${cfg.llm.apiKeyEnv}，请求将不带鉴权`)
 }
 
+for (const userId of cfg.ignoreUsers) {
+  const removed = sql.dropUserPending.run(userId).changes
+  if (removed) log('INFO', `已丢弃忽略名单 ${userId} 的 ${removed} 条待总结消息`)
+}
+
 if (process.argv.includes('--test-llm')) {
   try {
     const sample = [
@@ -768,10 +1006,32 @@ if (process.argv.includes('--test-llm')) {
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: sample },
     ])
-    console.log(`接口可用：${llmEndpoint()}\n候选模型：${cfg.llm.models.join(' > ')}\n实际使用：${lastModelUsed}\n---\n${reply}`)
+    const digest = parseDigest(reply)
+    console.log(`接口可用：${llmEndpoint()}\n候选模型：${cfg.llm.models.join(' > ')}\n实际使用：${lastModelUsed}\n---\n${digest ? digestToText(digest) : `（没有按 JSON 返回）\n${reply}`}`)
+    if (digest) {
+      const now = Date.now()
+      await renderToFile({ id: 0, group_id: '测试群', start_time: now - 600000, end_time: now, count: 3 }, { ...digest, model: lastModelUsed }, 'test-llm.png')
+    }
     process.exit(0)
   } catch (error) {
     console.error(`接口测试失败：${error.message}`)
+    process.exit(1)
+  }
+}
+
+if (process.argv.includes('--preview')) {
+  try {
+    const [top] = sql.pendingCounts.all()
+    if (!top) throw new Error('没有待总结的消息')
+    const rows = sql.pendingRows.all(top.group_id, cfg.batch.maxMessages)
+    const { text, digest } = await summarize(top.group_id, rows)
+    console.log(`模型：${lastModelUsed}，${rows.length} 条\n---\n${text}`)
+    if (digest) {
+      await renderToFile({ id: 0, group_id: top.group_id, start_time: rows[0].time, end_time: rows.at(-1).time, count: rows.length }, digest, 'preview.png')
+    }
+    process.exit(0)
+  } catch (error) {
+    console.error(`预览失败：${error.message}`)
     process.exit(1)
   }
 }

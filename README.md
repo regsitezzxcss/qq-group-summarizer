@@ -12,7 +12,7 @@ E:\QQBot
     ├── start.cmd         启动总结程序
     ├── src\main.mjs
     ├── data\messages.db  消息与总结记录（SQLite）
-    ├── summaries\        每天一个 Markdown 存档
+    ├── summaries\        每天一个 Markdown 存档，以及每批的总结图（PNG）
     └── logs\             运行日志
 ```
 
@@ -23,6 +23,9 @@ E:\QQBot
 3. 在「插件」页安装并启用「OneBot 11」，在侧边栏「OneBot 11」页添加一个正向 WebSocket：监听 `127.0.0.1`，端口 `3001`，消息格式选 array。如果设了 Token，要和 `config.json` 里的 `onebot.token` 一致。
 4. 编辑 `config.json`，至少要填 `ownerQQ`、`llm.baseUrl`、`llm.model` 和 `llm.apiKey`（也可以改用环境变量 `SUMMARY_API_KEY`）。
 5. 运行 `start.cmd --test-llm` 测试总结接口（只测模型，不需要 OneBot，也不推送），它会打印候选模型和实际用上的模型。通过后双击 `start.cmd` 正式运行。
+6. 想先看真实效果，可以运行 `node src/main.mjs --preview`：它用库里还没总结的消息生成一次总结，图片存到 `summaries\preview.png`，不推送，也不改数据库。
+
+出图要用 `rsvg-convert` 和中文字体。Debian/Ubuntu 上运行 `sudo apt-get install librsvg2-bin fonts-wqy-microhei`。缺少这两样时只发文字，不影响总结。
 
 ## 配置项
 
@@ -32,6 +35,7 @@ E:\QQBot
 | `ownerQQ` | 接收总结的主号 |
 | `groups` | 只总结这些群号，留空表示小号所在的全部群 |
 | `excludeGroups` | 排除的群号 |
+| `ignoreUsers` | 不记录这些 QQ 号的消息，默认忽略 Q群管家（2854196310）这类机器人。启动时会顺带删掉它们还没总结的消息 |
 | `batch.minMessages` | 单群至少攒多少条才总结（默认 400） |
 | `batch.maxMessages` | 每批最多多少条（默认 600）；积压更多时平均拆成几批 |
 | `batch.intervalMinutes` | 两次总结的最短间隔（默认 45） |
@@ -42,6 +46,8 @@ E:\QQBot
 | `llm.apiKey` / `llm.apiKeyEnv` | 接口密钥；`apiKey` 留空时读取 `apiKeyEnv` 指定的环境变量（默认 `SUMMARY_API_KEY`） |
 | `llm.extraHeaders` | 额外的请求头 |
 | `push.importantLines` | 推送里附带多少条重点原文（默认 10，填 0 关闭） |
+| `push.image` / `push.savePng` | 是否先私聊发一张总结图，以及是否把图存到 `summaries\` |
+| `render.command` / `width` / `font` | 把 SVG 转成 PNG 的命令（默认 `rsvg-convert`）、图片宽度和字体 |
 | `storage.retentionDays` | 已总结的原始消息保留多少天 |
 
 ## 主号私聊小号的指令

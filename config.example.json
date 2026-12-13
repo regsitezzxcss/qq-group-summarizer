@@ -6,6 +6,7 @@
   "ownerQQ": "",
   "groups": [],
   "excludeGroups": [],
+  "ignoreUsers": ["2854196310"],
   "batch": {
     "minMessages": 400,
     "maxMessages": 600,
@@ -25,7 +26,7 @@
     "apiKeyEnv": "SUMMARY_API_KEY",
     "model": "",
     "temperature": 0.3,
-    "maxTokens": 1200,
+    "maxTokens": 2000,
     "timeoutSeconds": 120,
     "extraHeaders": {}
   },
@@ -33,7 +34,14 @@
     "maxCharsPerMessage": 1500,
     "delayMs": 3000,
     "importantLines": 10,
-    "saveMarkdown": true
+    "saveMarkdown": true,
+    "image": true,
+    "savePng": true
+  },
+  "render": {
+    "command": "rsvg-convert",
+    "width": 1080,
+    "font": "WenQuanYi Micro Hei, Noto Sans CJK SC, sans-serif"
   },
   "storage": {
     "retentionDays": 30,
